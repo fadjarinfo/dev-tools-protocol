@@ -1,0 +1,435 @@
+// src/core/CDPClient.js
+import { EventEmitter } from "node:events";
+import { existsSync } from "node:fs";
+import net from "node:net";
+import os from "node:os";
+import path from "node:path";
+
+export class CDPClient extends EventEmitter {
+	ws = null;
+	messageId = 1;
+	callbacks = new Map();
+	activePlugins = new Map();
+	isShuttingDown = false;
+
+	constructor(options = {}) {
+		super();
+		const {
+			browserPath,
+			pluginPaths,
+			scenariosPath,
+			host = "localhost",
+			port = 9222,
+			globalConfig = {},
+			debug = false,
+      platform = 'auto',
+		} = options;
+
+		this.host = host;
+		this.port = port;
+		this.url = `http://${host}:${port}`;
+		
+		this.pluginPaths = pluginPaths || [];
+		this.scenariosPath = scenariosPath
+			? Array.isArray(scenariosPath)
+				? scenariosPath
+				: [scenariosPath]
+			: [path.resolve("./src/scenarios")];
+		this.globalConfig = globalConfig;
+		this.debug = debug;
+    this.browserArgs = this.getBrowserArgs(options.browserArgs);
+
+    //platform detection
+    this.platform = platform === 'auto' ? this.detectPlatform() : platform;
+    this.browserPath = browserPath || this.getDefaultBrowserPath();
+	}
+
+  /**
+   * Deteksi platform secara otomatis
+   */
+  detectPlatform() {
+    // Cek apakah berjalan di Termux
+    if (process.env.TERMUX_VERSION || 
+        process.env.PREFIX?.includes('com.termux') ||
+        os.platform() === 'android') {
+      return 'termux';
+    }
+    return 'desktop';
+  }
+
+  /**
+   * Default browser path berdasarkan platform
+   */
+  getDefaultBrowserPath() {
+    if (this.platform === 'termux') {
+      // Termux: cek beberapa kemungkinan path
+      const termuxPaths = [
+        '/data/data/com.termux/files/usr/bin/chromium',
+        '/data/data/com.termux/files/usr/bin/chromium-browser',
+        `${process.env.PREFIX}/bin/chromium`,
+        `${process.env.PREFIX}/bin/chromium-browser`
+      ];
+      
+      // Return path pertama yang ada, atau default
+      for (const p of termuxPaths) {
+        if (existsSync(p)) {return p;}
+      }
+
+      throw new Error(
+        `Chromium tidak ditemukan di Termux.\n` +
+        `Dicari di:\n${candidates.map(p => `  - ${p}`).join('\n')}\n` +
+        `Install dengan: pkg install chromium`
+      );
+    }
+    
+    // Desktop: return null, user harus specify
+    return null;
+  }
+
+  /**
+   * Browser arguments berdasarkan platform
+   */
+  getBrowserArgs(customArgs = []) {
+    const baseArgs = [
+      `--remote-debugging-port=${this.port}`,
+      '--no-first-run'
+    ];
+
+    if (this.platform === 'termux') {
+      baseArgs.push(
+        '--no-sandbox',           // Wajib di Termux
+        '--disable-dev-shm-usage', // /dev/shm terbatas di Android
+        '--disable-gpu',          // Safe default untuk Termux-X11
+        '--disable-software-rasterizer',
+        '--single-process'        // Hemat RAM di mobile
+      );
+      
+      // Set DISPLAY untuk Termux-X11
+      if (!process.env.DISPLAY) {
+        process.env.DISPLAY = ':0';
+      }
+    }
+
+    // Custom args override/extend default
+    return [...baseArgs, ...customArgs];
+  }
+
+
+	/**
+	 * Dynamic Plugin Loader
+	 */
+	async loadPlugins() {
+		for (const pluginPath of this.pluginPaths) {
+			try {
+				const module = await import(pluginPath);
+				const PluginClass = module.default;
+
+				if (!PluginClass) {
+					throw new Error("File tidak memiliki 'export default class'");
+				}
+
+				const name = PluginClass.pluginName || pluginPath;
+				const instance = new PluginClass(this);
+
+				if (typeof instance.init === "function") {
+					await instance.init();
+				}
+
+				this.activePlugins.set(name, instance);
+				console.log(`   ✅ [${name}] Plugin aktif.`);
+			} catch (err) {
+				console.error(`   ❌ Gagal memuat ${pluginPath}: ${err.message}`);
+			}
+		}
+	}
+
+	/**
+	 * Unload semua plugin dan bersihkan state
+	 */
+	async unloadPlugins() {
+		if (this.activePlugins.size === 0) return;
+		console.log("🧹 Melepas semua plugin...");
+
+		for (const [name, instance] of this.activePlugins) {
+			if (typeof instance.destroy === "function") {
+				await instance.destroy();
+			}
+			console.log(`   🗑️ [${name}] Plugin dilepas.`);
+		}
+		this.activePlugins.clear();
+	}
+
+	/**
+	 * Mendapatkan daftar tools dari semua plugin aktif
+	 * Menggunakan namespace untuk menghindari konflik nama
+	 */
+	getAvailableTools() {
+		const tools = [];
+		for (const [pluginName, instance] of this.activePlugins) {
+			if (typeof instance.getTools === "function") {
+				const pluginTools = instance.getTools();
+				const namespacedTools = pluginTools.map((tool) => ({
+					...tool,
+					name: `${pluginName}_${tool.name}`,
+				}));
+				tools.push(...namespacedTools);
+			}
+		}
+		return tools;
+	}
+
+	/**
+	 * Entry point: Launch browser dan setup koneksi
+	 */
+	async launchBrowser() {
+    if (!this.browserPath) {
+      console.log(`❌ browserPath belum diatur. Di platform "${this.platform}", silakan specify manual.`);
+      return;
+    }
+
+    console.log(`🚀 Platform: ${this.platform}`);
+    console.log(`🚀 Mengeksekusi ${this.browserPath}`);
+    if (this.debug) console.log(`   Args: ${this.browserArgs.join(' ')}`);
+
+    const profileDir = `${os.tmpdir()}/cdp-profile-${Date.now()}`;
+    const spawnArgs = [...this.browserArgs, `--user-data-dir=${profileDir}`];
+
+    const browserProcess = Bun.spawn(
+      [this.browserPath, ...spawnArgs],
+      { 
+        stdout: "ignore", 
+        stderr: "ignore",
+        env: { ...process.env } // Pastikan DISPLAY ter-pass
+      }
+    );
+
+    try {
+      await this.waitForPort(this.host, this.port);
+      await new Promise(r => setTimeout(r, 500));
+      await this.detectProtocol();
+
+      console.log("   Mengambil daftar target (tab)...");
+      const listRes = await fetch(`${this.url}/json/list`);
+      const targets = await listRes.json();
+
+      const pageTarget = targets.find(t => t.type === 'page');
+      if (!pageTarget) {
+        throw new Error("Tab tidak ditemukan. Pastikan browser terbuka.");
+      }
+
+      console.log(`   Target ditemukan: "${pageTarget.title}" (${pageTarget.url})`);
+      if (this.debug) console.log(`pageTarget:`, pageTarget);
+
+      console.log("2. [WS] Membuka koneksi WebSocket...");
+      const ws = new WebSocket(pageTarget.webSocketDebuggerUrl);
+
+      await new Promise((resolve, reject) => {
+        ws.onopen = () => {
+          console.log("✅ WebSocket terhubung dan siap menerima perintah!\n");
+          resolve();
+        };
+        ws.onerror = () => reject(new Error("Gagal membuka koneksi WebSocket"));
+      });
+
+      ws.onmessage = (event) => {
+        const data = JSON.parse(event.data);
+
+        if (data.id) {
+          const cb = this.callbacks.get(data.id);
+          if (cb) {
+            this.callbacks.delete(data.id);
+            if (data.error) {
+              cb.reject(new Error(`CDP Error: ${data.error.message}`));
+            } else {
+              cb.resolve(data.result);
+            }
+          }
+        } else {
+          this.emit(data.method, data.params);
+        }
+      };
+
+      ws.onclose = () => {
+        if (this.isShuttingDown) return;
+        console.warn("⚠️ [WARNING] Koneksi WebSocket ke browser terputus secara tiba-tiba.");
+        this.emit('Browser.disconnected');
+      };
+
+      this.ws = ws;
+
+      if (this.pluginPaths.length > 0) {
+        console.log(`🔌 Memuat ${this.pluginPaths.length} plugin...`);
+        await this.loadPlugins();
+      }
+
+    } catch (e) {
+      console.error("❌ Gagal Launch:", e.message);
+      browserProcess.kill();
+      process.exit(1);
+    }
+
+    return browserProcess;
+  }
+
+	/**
+	 * Deteksi protokol CDP
+	 */
+	async detectProtocol() {
+		console.log(`🔍 Memindai port ${this.port}...\n`);
+
+		try {
+			const res = await fetch(`${this.url}/json/version`, {
+				signal: AbortSignal.timeout(2000),
+			});
+			if (res.ok) {
+				const data = await res.json();
+				console.log(`✅ [CDP DITEMUKAN] Browser: ${data.Browser}`);
+				return data;
+			}
+		} catch (e) {
+			console.log(
+				`⚠️  [HTTP] Port ${this.port} tidak merespons endpoint CDP.`,
+				e.message,
+			);
+		}
+	}
+
+	/**
+	 * Smart Waiter: Menunggu port terbuka di level OS
+	 */
+	async waitForPort(host, port, maxWaitMs = 60000) {
+		console.log(
+			`⏳ [SMART WAITER] Menunggu port ${port} terbuka di ${host}...`,
+		);
+		const startTime = Date.now();
+		let attempts = 0;
+
+		while (Date.now() - startTime < maxWaitMs) {
+			attempts++;
+			const isOpen = await new Promise((resolve) => {
+				const socket = new net.Socket();
+
+				const onError = () => {
+					socket.destroy();
+					resolve(false);
+				};
+
+				socket.once("error", onError);
+				socket.connect(port, host, () => {
+					socket.removeListener("error", onError);
+					socket.end();
+					resolve(true);
+				});
+			});
+
+			if (isOpen) {
+				console.log(
+					`✅ [PORT AKTIF] Port ${port} terdeteksi terbuka oleh OS setelah ${attempts} percobaan.`,
+				);
+				return true;
+			}
+
+			await new Promise((resolve) => setTimeout(resolve, 200));
+		}
+
+		throw new Error(
+			`Gagal: Port ${port} tidak pernah terbuka setelah ${maxWaitMs / 1000} detik.`,
+		);
+	}
+
+	/**
+	 * Graceful Shutdown: Tutup browser dengan aman
+	 */
+	async close(browserProcess) {
+		this.isShuttingDown = true;
+		console.log("\n🛑 [SHUTDOWN] Memulai prosedur pematian graceful...");
+
+		try {
+			// 1. Lepas semua plugin terlebih dahulu
+			await this.unloadPlugins();
+
+			// 2. Ambil URL WebSocket Level Browser
+			const versionRes = await fetch(`${this.url}/json/version`);
+			const { webSocketDebuggerUrl } = await versionRes.json();
+
+			console.log("🔌 Terhubung ke Otak Browser (Level Browser)...");
+			const ws = new WebSocket(webSocketDebuggerUrl);
+			await new Promise((resolve) => {
+				ws.onopen = resolve;
+			});
+
+			// Helper untuk kirim command di level browser
+			let msgId = 1;
+			const sendCmd = (method, params = {}) => {
+				const id = msgId++;
+				return new Promise((resolve, reject) => {
+					const handler = (event) => {
+						const data = JSON.parse(event.data);
+						if (data.id === id) {
+							ws.removeEventListener("message", handler);
+							data.error
+								? reject(new Error(data.error.message))
+								: resolve(data.result);
+						}
+					};
+					ws.addEventListener("message", handler);
+					ws.send(JSON.stringify({ id, method, params }));
+				});
+			};
+
+			// 3. Sensus semua tab
+			console.log("📋 Mendata semua tab yang terbuka...");
+			const { targetInfos } = await sendCmd("Target.getTargets");
+
+			// 4. Hancurkan semua tab dari luar (bypass dialog & beforeunload)
+			console.log(
+				`🔨 Menghancurkan ${targetInfos.length} target secara paksa...`,
+			);
+			for (const target of targetInfos) {
+				if (target.type === "page" || target.type === "background_page") {
+					try {
+						await sendCmd("Target.closeTarget", { targetId: target.targetId });
+						console.log(`   ✅ Tab "${target.title}" berhasil dihancurkan.`);
+					} catch (_e) {
+						// Abaikan error jika tab sudah tertutup sendiri
+					}
+				}
+			}
+
+			// 5. Matikan mesin browser yang kini sudah kosong
+			console.log("🔌 Mematikan mesin browser...");
+			await sendCmd("Browser.close");
+
+			ws.close();
+			console.log(
+				"🎉 Browser ditutup secara GRACEFUL. Port bersih, tanpa force kill OS.",
+			);
+		} catch (error) {
+			console.error(
+				"⚠️ Gagal shutdown via CDP, fallback ke OS kill:",
+				error.message,
+			);
+			if (browserProcess) browserProcess.kill(9);
+		}
+	}
+
+	/**
+	 * Kirim perintah ke browser via WebSocket
+	 */
+	send(method, params = {}) {
+		if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
+			return Promise.reject(
+				new Error(
+					"Gagal mengirim perintah: WebSocket belum terhubung atau sudah terputus.",
+				),
+			);
+		}
+
+		const id = this.messageId++;
+		return new Promise((resolve, reject) => {
+			this.callbacks.set(id, { resolve, reject });
+			const payload = JSON.stringify({ id, method, params });
+			this.ws.send(payload);
+		});
+	}
+}
