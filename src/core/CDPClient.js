@@ -337,6 +337,86 @@ export class CDPClient extends EventEmitter {
 		);
 	}
 
+  /**
+   * Navigasi ke URL dan pastikan halaman valid sebelum return.
+   * Ini adalah method REKOMENDASI untuk semua skenario.
+   * 
+   * @param {string} url - Target URL
+   * @param {object} options - Konfigurasi tambahan
+   * @returns {Promise<{success: boolean, url: string, title?: string, error?: string}>}
+   */
+  async navigateAndValidate(url, options = {}) {
+    const {
+      timeout = 15000,
+      minContentLength = 50,
+      waitForEvent = 'Page.loadEventFired'
+    } = options;
+  
+    // 1. Siapkan listener SEBELUM navigate
+    const loadPromise = new Promise((resolve) => {
+      this.once(waitForEvent, resolve);
+    });
+  
+    // 2. Kirim perintah navigasi
+    await this.send('Page.navigate', { url });
+  
+    // 3. Tunggu load dengan timeout
+    try {
+      await Promise.race([
+        loadPromise,
+        new Promise((_, reject) =>
+          setTimeout(() => reject(new Error(`Load timeout setelah ${timeout}ms`)), timeout)
+        )
+      ]);
+    } catch (err) {
+      return { success: false, url, error: err.message };
+    }
+  
+    // 4. Validasi halaman
+    return await this.validatePage(url, { minContentLength });
+  }
+  
+  /**
+   * Validasi apakah halaman yang sedang aktif layak diekstrak.
+   * Dipanggil otomatis oleh navigateAndValidate(), 
+   * tapi juga bisa dipanggil manual jika perlu.
+   */
+  async validatePage(expectedUrl, options = {}) {
+    const { minContentLength = 50 } = options;
+  
+    // ✅ SATU round-trip, bukan tiga
+    const { result } = await this.send('Runtime.evaluate', {
+      expression: `
+        JSON.stringify({
+          url: window.location.href,
+          title: document.title,
+          bodyLength: document.body?.innerText?.trim().length || 0
+        })
+      `,
+      returnByValue: true
+    });
+  
+    const { url: actualUrl, title, bodyLength } = JSON.parse(result.value);
+  
+    // Validasi URL
+    const normalize = (u) => u.replace(/\/+$/, '').replace(/^file:\/{2,}/, 'file:///').toLowerCase();
+    if (normalize(actualUrl) !== normalize(expectedUrl)) {
+      return { success: false, url: expectedUrl, actualUrl, error: `URL mismatch` };
+    }
+  
+    // Validasi title
+    const INVALID_TITLES = new Set(['', 'new tab', 'error', '404 not found', 'about:blank']);
+    if (INVALID_TITLES.has(title.toLowerCase().trim())) {
+      return { success: false, url: expectedUrl, title, error: `Invalid page title: "${title}"` };
+    }
+  
+    // Validasi konten
+    if (bodyLength < minContentLength) {
+      return { success: false, url: expectedUrl, contentLength: bodyLength, error: `Page too short (${bodyLength} chars)` };
+    }
+  
+    return { success: true, url: expectedUrl, title };
+  }
 	/**
 	 * Graceful Shutdown: Tutup browser dengan aman
 	 */

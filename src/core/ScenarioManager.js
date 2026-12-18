@@ -81,6 +81,16 @@ export class ScenarioManager {
     }
   }
 
+  async unloadAll() {
+  for (const [name, instance] of this.scenarios) {
+    if (typeof instance.destroy === 'function') {
+      await instance.destroy();
+    }
+    console.log(`   🗑️  [${name}] Scenario unloaded`);
+  }
+  this.scenarios.clear();
+}
+
   async run(scenarioName, params) {
     const scenario = await this.loadScenario(scenarioName);
     return await scenario.execute(params);

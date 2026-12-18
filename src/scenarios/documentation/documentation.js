@@ -1,4 +1,4 @@
-// src/scenarios/DocumentationScenario.js
+// src/scenarios/documentation/documentation.js
 
 export default class DocumentationScenario {
 	static scenarioName = "documentation";
@@ -28,8 +28,16 @@ export default class DocumentationScenario {
 			}
 		}
 
-		// Fallback ke adapter 'generic' jika ada
-		return this.adapters.get("generic") || null;
+    const generic = this.adapters.get('generic-documentation') 
+    || this.adapters.get('generic');
+  
+    if (generic) {
+      console.log(`   [Scenario] Tidak ada adapter spesifik untuk URL, gunakan generic`);
+      return generic;
+    }
+  
+    // Jika tidak ada sama sekali, return null
+    return null;
 	}
 
 	/**
@@ -37,8 +45,8 @@ export default class DocumentationScenario {
 	 */
 	async execute(params) {
 		const { url, adapterName, action = "extractPage", ...rest } = params;
-
-		// Pilih adapter: explicit > auto-detect > null
+    
+    // Pilih adapter: explicit > auto-detect > null
 		let adapter;
 		if (adapterName) {
 			adapter = this.adapters.get(adapterName);
@@ -46,12 +54,14 @@ export default class DocumentationScenario {
 			adapter = this.detectAdapter(url);
 		}
 
-		if (!adapter) {
-			throw new Error(
-				`Adapter tidak ditemukan untuk: ${url || adapterName}. ` +
-					`Adapter tersedia: ${Array.from(this.adapters.keys()).join(", ")}`,
-			);
-		}
+    if (!adapter) {
+      const available = Array.from(this.adapters.keys());
+      throw new Error(
+        `Adapter tidak ditemukan.\n` +
+        `  URL: ${url}\n` +
+        `  Adapter tersedia: ${available.join(', ') || '(kosong)'}`
+      );
+    }
 
 		// Delegate ke adapter
 		switch (action) {
@@ -69,30 +79,35 @@ export default class DocumentationScenario {
 	/**
 	 * Ekstrak halaman dokumentasi secara lengkap
 	 */
-	async extractDocumentationPage(adapter, params) {
-		const readPlugin = await this.getReadPlugin();
-
-		// Gunakan adapter config untuk mendapatkan struktur
-		const structure = await readPlugin.getPageStructure(adapter);
-
-		if (!structure.success) {
-			return structure;
-		}
-
-		// Post-process: kategorisasi section berdasarkan role dokumentasi
-		return {
-			success: true,
-			scenario: "documentation",
-			adapter: adapter.constructor.adapterName,
-			page: {
-				navigation: structure.sections.navigation || structure.sections.sidebar,
-				content: structure.sections.content || structure.sections.main,
-				header: structure.sections.header,
-				breadcrumb: structure.sections.breadcrumb,
-			},
-		};
-	}
-
+  async extractDocumentationPage(adapter) {
+    const readPlugin = await this.getReadPlugin();
+    const structure = await readPlugin.getPageStructure(adapter);
+  
+    if (!structure.success) {
+      return structure;
+    }
+  
+    // Bangun page object hanya dari section yang benar-benar ada
+    const page = {};
+  
+    const nav = structure.sections.navigation || structure.sections.sidebar;
+    if (nav) page.navigation = nav;
+  
+    const content = structure.sections.content || structure.sections.main;
+    if (content) page.content = content;
+  
+    if (structure.sections.header) page.header = structure.sections.header;
+    if (structure.sections.breadcrumb) page.breadcrumb = structure.sections.breadcrumb;
+  
+    return {
+      success: true,
+      scenario: 'documentation',
+      adapter: adapter.constructor.adapterName,
+      sectionsFound: Object.keys(page),  // ← Eksplisit: section mana yang berhasil
+      page
+    };
+  }
+  
 	/**
 	 * Ekstrak hanya navigation (daftar halaman)
 	 */

@@ -11,7 +11,6 @@ export default class ReadPlugin {
 
   constructor(cdp) {
     this.cdp = cdp;
-    // ✅ PERTAHANKAN default values + hierarchical config
     this.config = {
       outputFormat: 'json',
       maxNodes: 1000,
@@ -29,7 +28,6 @@ export default class ReadPlugin {
     await this.cdp.send('Accessibility.enable');
   }
 
-  // ✅ PERTAHANKAN method existing
   async getPageSemantics() {
     try {
       const { nodes } = await this.cdp.send('Accessibility.getFullAXTree');
@@ -72,7 +70,6 @@ export default class ReadPlugin {
     }
   }
 
-  // ✅ PERTAHANKAN method existing
   async getPageStructure(adapter = null) {
     // 🆕 Tambahan: merge adapter config jika ada
     const effectiveConfig = adapter?.getConfig?.()
@@ -100,7 +97,6 @@ export default class ReadPlugin {
     };
   }
 
-  // ✅ PERTAHANKAN method existing dengan tambahan parameter config
   async getPageSections(config = this.config) {
     await this.cdp.send('DOM.enable');
     const { root } = await this.cdp.send('DOM.getDocument');
@@ -129,7 +125,6 @@ export default class ReadPlugin {
     return sections;
   }
 
-  // ✅ PERTAHANKAN method existing
   async getSectionSemantics(sectionNodeId) {
     await this.cdp.send('Accessibility.enable');
     const { nodes } = await this.cdp.send('Accessibility.getPartialAXTree', {
@@ -146,7 +141,6 @@ export default class ReadPlugin {
       }));
   }
 
-  // ✅ PERTAHANKAN method existing
   async getFullTreeForVisualization() {
     try {
       const { nodes } = await this.cdp.send('Accessibility.getFullAXTree');
@@ -167,7 +161,6 @@ export default class ReadPlugin {
     }
   }
 
-  // ✅ PERTAHANKAN method existing
   async getTreeStats() {
     try {
       const { nodes } = await this.cdp.send('Accessibility.getFullAXTree');
@@ -193,7 +186,6 @@ export default class ReadPlugin {
     }
   }
 
-  // ✅ PERTAHANKAN method existing
   formatAsMarkdown(nodes) {
     return nodes.map(node => {
       const indent = node.role === 'heading' ? `# ` : '- ';
@@ -201,12 +193,10 @@ export default class ReadPlugin {
     }).join('\n');
   }
 
-  // ✅ PERTAHANKAN method existing
   async destroy() {
     await this.cdp.send('Accessibility.disable');
   }
 
-  // ✅ PERTAHANKAN method existing
   getTools() {
     return [{
       name: 'read_page',
