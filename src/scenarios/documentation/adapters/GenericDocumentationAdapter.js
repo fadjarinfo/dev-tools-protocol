@@ -1,4 +1,4 @@
-// src/scenarios/adapters/GenericDocumentationAdapter.js
+// src/scenarios/documentation/adapters/GenericDocumentationAdapter.js
 
 export default class GenericDocumentationAdapter {
 	static adapterName = "generic-documentation";

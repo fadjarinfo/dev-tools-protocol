@@ -1,4 +1,4 @@
-# Dokumentasi Teknis: `ScenarioManager`
+# ScenarioManager
 
 ## Definisi
 
@@ -24,7 +24,7 @@ Menyediakan mekanisme *discovery* yang aman. Sistem dapat memindai dan mengekstr
 
 ---
 
-## Kontrak API
+## API Reference
 
 | Method | Signature | Deskripsi |
 | :--- | :--- | :--- |
@@ -37,7 +37,7 @@ Menyediakan mekanisme *discovery* yang aman. Sistem dapat memindai dan mengekstr
 
 ## Relasi dengan Komponen Lain
 
-### `CDPClient` (Dependency)
+### [`CDPClient` (Dependency)](./README-CDPClient.md)
 `ScenarioManager` menerima `CDPClient` melalui constructor. `CDPClient` menyediakan:
 - Koneksi WebSocket ke browser
 - Method `send()` untuk perintah CDP

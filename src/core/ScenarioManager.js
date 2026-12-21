@@ -11,25 +11,58 @@ export class ScenarioManager {
       : [cdpClient.scenariosPath];
   }
 
+  /**
+   * Mencari file scenario di semua path yang dikonfigurasi.
+   * Mendukung dua konvensi penamaan:
+   * 1. PascalCase: DocumentationScenario.js (recommended)
+   * 2. snake_case: documentation_scenario.js (fallback)
+   * 3. Exact match: documentation.js (legacy fallback)
+   */
   async findScenario(scenarioName) {
-    // Cari scenario di semua path yang dikonfigurasi
+    // Urutan prioritas pencarian
+    const candidates = [
+      `${this.toPascalCase(scenarioName)}Scenario.js`,  // DocumentationScenario.js
+      `${scenarioName}_scenario.js`,                    // documentation_scenario.js
+      `${scenarioName}.js`                              // documentation.js (legacy)
+    ];
+
     for (const basePath of this.searchPaths) {
-      const scenarioPath = path.join(basePath, scenarioName, `${scenarioName}.js`);
-      
+      const scenarioDir = path.join(basePath, scenarioName);
+
       try {
-        await fs.access(scenarioPath);
-        return scenarioPath; // Found!
-      } catch (err) {
-        // Not found in this path, continue searching
+        await fs.access(scenarioDir);
+        const files = await fs.readdir(scenarioDir);
+
+        // Cari file pertama yang cocok dengan kandidat
+        for (const candidate of candidates) {
+          if (files.includes(candidate)) {
+            return path.join(scenarioDir, candidate);
+          }
+        }
+      } catch (_err) {
         continue;
       }
     }
-    
+
     throw new Error(
-      `Scenario "${scenarioName}" tidak ditemukan di path manapun:\n` +
-      this.searchPaths.map(p => `  - ${p}`).join('\n')
+      `Scenario "${scenarioName}" tidak ditemukan di path manapun.\n` +
+      `Dicari: ${candidates.join(', ')}\n` +
+      `Search paths:\n${this.searchPaths.map(p => `  - ${p}`).join('\n')}`
     );
   }
+
+  /**
+   * Convert kebab-case atau snake_case ke PascalCase
+   * "documentation" → "Documentation"
+   * "web-reading" → "WebReading"
+   * "ecommerce_scraper" → "EcommerceScraper"
+   */
+  toPascalCase(str) {
+    return str
+      .replace(/[-_](.)/g, (_, char) => char.toUpperCase())
+      .replace(/^(.)/, (_, char) => char.toUpperCase());
+  }
+
 
   async loadScenario(scenarioName) {
     if (this.scenarios.has(scenarioName)) {
