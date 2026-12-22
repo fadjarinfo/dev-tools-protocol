@@ -204,7 +204,7 @@ export class CDPClient extends EventEmitter {
     );
 
     try {
-      await this.waitForPort(this.host, this.port);
+      await this.waitForBrowserReady(browserProcess, this.host, this.port);
       await new Promise(r => setTimeout(r, 500));
       await this.detectProtocol();
 
@@ -375,7 +375,78 @@ export class CDPClient extends EventEmitter {
     // 4. Validasi halaman
     return await this.validatePage(url, { minContentLength });
   }
+
+    /**
+   * Menunggu browser siap menerima koneksi CDP
+   * Menggunakan kombinasi: process readiness + single TCP probe
+   * BUKAN polling blind
+   */
+  async waitForBrowserReady(browserProcess, host, port, maxWaitMs = 30000) {
+    console.log(`⏳ [WAIT] Menunggu browser siap di port ${port}...`);
+    const startTime = Date.now();
   
+    // Strategy 1: Cek apakah proses masih hidup
+    // Jika proses mati sebelum port terbuka, jangan tunggu sampai timeout
+    const isAlive = () => {
+      try {
+        // Bun subprocess: kill(0) tidak membunuh, hanya cek existence
+        browserProcess.kill(0);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+  
+    // Strategy 2: Single TCP probe dengan retry cerdas
+    // Bukan polling fixed-interval, tapi exponential backoff
+    let delay = 300;
+    const maxDelay = 2000;
+    let attempts = 0;
+  
+    while (Date.now() - startTime < maxWaitMs) {
+      attempts++;
+  
+      // Cek proses dulu — jika mati, abort segera
+      if (!isAlive()) {
+        throw new Error('Browser process exited before port became available');
+      }
+  
+      // Single TCP probe
+      const isOpen = await new Promise((resolve) => {
+        const socket = new net.Socket();
+        const timer = setTimeout(() => {
+          socket.destroy();
+          resolve(false);
+        }, 1000); // 1s timeout per probe, bukan 200ms
+  
+        socket.once('error', () => {
+          clearTimeout(timer);
+          socket.destroy();
+          resolve(false);
+        });
+  
+        socket.connect(port, host, () => {
+          clearTimeout(timer);
+          socket.removeListener('error', () => {});
+          socket.end();
+          resolve(true);
+        });
+      });
+  
+      if (isOpen) {
+        const elapsed = Date.now() - startTime;
+        console.log(`✅ [READY] Port ${port} terbuka setelah ${elapsed}ms (${attempts} probes)`);
+        return true;
+      }
+  
+      // Exponential backoff: 300ms → 600ms → 1200ms → 2000ms (cap)
+      await new Promise(r => setTimeout(r, delay));
+      delay = Math.min(delay * 2, maxDelay);
+    }
+  
+    throw new Error(`Browser tidak siap setelah ${maxWaitMs / 1000}s (${attempts} probes)`);
+  }
+    
   /**
    * Validasi apakah halaman yang sedang aktif layak diekstrak.
    * Dipanggil otomatis oleh navigateAndValidate(), 
