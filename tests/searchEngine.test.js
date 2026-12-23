@@ -4,7 +4,13 @@ import { CDPClient } from '../src/core/CDPClient.js';
 import SearchEngineScenario from '../src/scenarios/search/SearchEngineScenario.js';
 import GoogleAdapter from '../src/scenarios/search/adapters/GoogleAdapter.js';
 import { DuckDuckGoAdapter } from '../src/scenarios/search/adapters/DuckDuckGoAdapter.js';
+import { BingAdapter } from '../src/scenarios/search/adapters/BingAdapter.js';
 import GenericSearchAdapter from '../src/scenarios/search/adapters/GenericSearchAdapter.js';
+
+import { join } from 'path';
+import { homedir } from 'os';
+import { readFileSync, unlinkSync, existsSync } from 'fs';
+import { createExporter } from '../src/exporters/index.js';
 
 describe('SearchEngineScenario', () => {
   const TEST_TIMEOUT = 60000;
@@ -26,9 +32,10 @@ describe('SearchEngineScenario', () => {
     scenario = new SearchEngineScenario(cdp);
     scenario.registerAdapter('google', new GoogleAdapter(cdp));
     scenario.registerAdapter('duckduckgo', new DuckDuckGoAdapter(cdp));
+    scenario.registerAdapter('bing', new BingAdapter(cdp));
     scenario.registerAdapter('generic', new GenericSearchAdapter(cdp));
   }, HOOK_TIMEOUT);
-
+8
   afterAll(async () => {
     if (cdp) await cdp.close(browserProcess);
   }, HOOK_TIMEOUT);
@@ -222,6 +229,92 @@ describe('SearchEngineScenario', () => {
     expect(result.engine).toBe('duckduckgo');
     expect(result.totalResults).toBeGreaterThan(0);
     expect(result.totalResults).toBeLessThanOrEqual(5);
+  }, TEST_TIMEOUT);
+
+  test('should handle pagination for DuckDuckGo', async () => {
+    const result = await scenario.execute({
+      engine: 'duckduckgo',
+      query: 'web scraping python',
+      pagination: { maxResults: 15, maxPages: 2 }
+    });
+  
+    expect(result.success).toBe(true);
+    expect(result.totalResults).toBeGreaterThan(0);
+    expect(result.totalResults).toBeLessThanOrEqual(15);
+    expect(result.pagesVisited).toBeGreaterThanOrEqual(1);
+  
+    for (let i = 0; i < result.results.length; i++) {
+      expect(result.results[i].position).toBe(i + 1);
+    }
+  }, TEST_TIMEOUT);
+
+
+  test('should return results from Bing', async () => {
+    const result = await scenario.execute({
+      engine: 'bing',
+      query: 'javascript tutorial',
+      pagination: { maxResults: 5, maxPages: 1 }
+    });
+  
+    // 🆕 DEBUG
+    if (!result.success) {
+      console.log('[BING DEBUG] Failed:', JSON.stringify(result, null, 2));
+    } else {
+      console.log(`[BING DEBUG] Success: ${result.totalResults} results`);
+    }
+  
+    expect(result.success).toBe(true);
+    expect(result.totalResults).toBeGreaterThan(0);
+    expect(result.engine).toBe('bing');
+  }, TEST_TIMEOUT);
+
+  test('should handle pagination for Bing', async () => {
+    const result = await scenario.execute({
+      engine: 'bing',
+      query: 'machine learning',
+      pagination: { maxResults: 15, maxPages: 2 }
+    });
+  
+    expect(result.success).toBe(true);
+    expect(result.totalResults).toBeGreaterThan(0);
+    expect(result.totalResults).toBeLessThanOrEqual(15);
+    expect(result.pagesVisited).toBeGreaterThanOrEqual(1);
+  
+    // Verifikasi position re-indexing
+    for (let i = 0; i < result.results.length; i++) {
+      expect(result.results[i].position).toBe(i + 1);
+    }
+  }, TEST_TIMEOUT);
+
+  test('should export search results to JSON file', async () => {
+    // 1. Search
+    const result = await scenario.execute({
+      engine: 'google',
+      query: 'nodejs express',
+      pagination: { maxResults: 3, maxPages: 1 }
+    });
+  
+    expect(result.success).toBe(true);
+    expect(result.totalResults).toBeGreaterThan(0);
+  
+    // 2. Export (terpisah dari scenario)
+    const outputPath = join(homedir(), 'tmp', 'integration-export.json');
+    const exporter = createExporter('json', result.results, {
+      engine: result.engine,
+      query: result.query,
+      pagesVisited: result.pagesVisited
+    });
+    const exported = await exporter.export(outputPath);
+  
+    expect(exported.count).toBe(result.totalResults);
+  
+    // 3. Verifikasi file
+    const content = JSON.parse(readFileSync(outputPath, 'utf-8'));
+    expect(content.results.length).toBe(result.totalResults);
+    expect(content.engine).toBe('google');
+    expect(content.query).toBe('nodejs express');
+  
+    unlinkSync(outputPath);
   }, TEST_TIMEOUT);
 
 });

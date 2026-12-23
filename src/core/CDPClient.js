@@ -15,6 +15,7 @@ export class CDPClient extends EventEmitter {
 	constructor(options = {}) {
 		super();
 		const {
+      proxy,
 			browserPath,
 			pluginPaths,
 			scenariosPath,
@@ -90,30 +91,34 @@ export class CDPClient extends EventEmitter {
    * Browser arguments berdasarkan platform
    */
   getBrowserArgs(customArgs = []) {
-    const baseArgs = [
-      `--remote-debugging-port=${this.port}`,
-      '--no-first-run'
-    ];
-
-    if (this.platform === 'termux') {
-      baseArgs.push(
-        '--no-sandbox',           // Wajib di Termux
-        '--disable-dev-shm-usage', // /dev/shm terbatas di Android
-        '--disable-gpu',          // Safe default untuk Termux-X11
-        '--disable-software-rasterizer',
-        '--single-process'        // Hemat RAM di mobile
-      );
-      
-      // Set DISPLAY untuk Termux-X11
-      if (!process.env.DISPLAY) {
-        process.env.DISPLAY = ':0';
+      const baseArgs = [
+          `--remote-debugging-port=${this.port}`,
+          '--no-first-run'
+      ];
+  
+      // 🆕 Inject proxy server flag
+      if (this.proxy) {
+          baseArgs.push(`--proxy-server=${this.proxy}`);
+          // Bypass proxy untuk localhost/CDP endpoint agar tidak mengganggu debugging
+          baseArgs.push('--proxy-bypass-list=localhost,127.0.0.1,<local>');
       }
-    }
-
-    // Custom args override/extend default
-    return [...baseArgs, ...customArgs];
+  
+      if (this.platform === 'termux') {
+          baseArgs.push(
+              '--no-sandbox',
+              '--disable-dev-shm-usage',
+              '--disable-gpu',
+              '--disable-software-rasterizer',
+              '--single-process'
+          );
+          
+          if (!process.env.DISPLAY) {
+              process.env.DISPLAY = ':0';
+          }
+      }
+  
+      return [...baseArgs, ...customArgs];
   }
-
 
 	/**
 	 * Dynamic Plugin Loader
@@ -583,4 +588,32 @@ export class CDPClient extends EventEmitter {
 			this.ws.send(payload);
 		});
 	}
+      
+  // 🆕 Proxy management helpers
+
+    /**
+     * Ganti proxy saat runtime. Browser harus di-restart agar berlaku.
+     */
+    setProxy(proxyUrl) {
+        this.proxy = proxyUrl || null;
+        this.browserArgs = this.getBrowserArgs();
+        if (this.debug) {
+            console.log(`   🔄 Proxy updated: ${this.proxy || '(none)'}`);
+        }
+    }
+
+    /**
+     * Cek apakah proxy dikonfigurasi
+     */
+    hasProxy() {
+        return !!this.proxy;
+    }
+
+    /**
+     * Ambil proxy yang sedang aktif
+     */
+    getProxy() {
+        return this.proxy;
+    }
+
 }

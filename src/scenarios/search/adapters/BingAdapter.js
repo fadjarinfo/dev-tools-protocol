@@ -1,51 +1,44 @@
 // src/scenarios/adapters/BingAdapter.js
 import SearchEngineAdapter from './SearchEngineAdapter.js';
 
-export default class BingAdapter extends SearchEngineAdapter {
+export class BingAdapter extends SearchEngineAdapter {
   static adapterName = 'bing';
-  static domains = ['bing.com'];
 
-  getHomepageUrl() { return 'https://www.bing.com'; }
+  getHomepageUrl() {
+    return 'https://www.bing.com';
+  }
 
   getSearchBoxSelector() {
     return '#sb_form_q, input[name="q"]';
   }
 
+  getInteractionMode() {
+    return 'searchbox';
+  }
+
   getResultsContainerSelector() {
-    return '#b_results';
+    return '#b_results, .b_algo';
   }
 
   getResultItemSelector() {
-    return '#b_results > li.b_algo';
-  }
-
-  getNextPageSelector() {
-    return 'a.sb_pagN, a[aria-label="Next page"]';
-  }
-
-  getValidationConfig() {
-    return {
-      resultsSelector: '#b_results',
-      captchaSelectors: [
-        '#turing_image',
-        '.turing_question',
-        'form[action*="verify"]'
-      ],
-      errorIndicators: [
-        'there are no results for',
-        'blocked',
-        'unusual traffic'
-      ],
-      minContentLength: 150
-    };
+    return '.b_algo';
   }
 
   getPaginationConfig() {
     return {
       maxResults: 10,
-      maxPages: 1,
+      maxPages: 3,
       resultsPerPage: 10,
-      delayBetweenPages: { min: 2000, max: 5000 }
+      delayBetweenPages: { min: 3000, max: 7000 }
+    };
+  }
+
+  getValidationConfig() {
+    return {
+      resultsSelector: this.getResultsContainerSelector(),
+      captchaSelectors: ['#turing_image', '.captcha'],
+      errorIndicators: ['blocked', 'unusual traffic', 'sorry'],
+      minContentLength: 200
     };
   }
 
@@ -55,25 +48,34 @@ export default class BingAdapter extends SearchEngineAdapter {
     const { result } = await this.cdp.send('Runtime.evaluate', {
       expression: `
         (() => {
-          const items = Array.from(
-            document.querySelectorAll('${itemSelector}')
-          ).slice(0, ${maxResults});
+          const allItems = document.querySelectorAll('${itemSelector}');
+          const results = [];
 
-          return items.map((el, index) => {
-            // Bing: h2 > a untuk title+url, p.caption untuk snippet
-            const titleEl = el.querySelector('h2 a');
-            const title = titleEl?.textContent?.trim() || '';
-            const url = titleEl?.href || '';
+          for (const el of allItems) {
+            if (results.length >= ${maxResults}) break;
 
-            const snippetEl = el.querySelector(
-              'p.b_lineclamp2, .b_caption p, p.caption'
-            );
+            // Bing pakai h2, bukan h3 seperti Google
+            const titleEl = el.querySelector('h2');
+            const linkEl = el.querySelector('a[href]');
+
+            if (!titleEl || !linkEl) continue;
+
+            const title = titleEl.textContent?.trim() || '';
+            let url = linkEl.href || '';
+
+            // Skip internal Bing redirect/ck URLs jika tidak ada URL asli
+            // Tapi tetap ambil karena kadang ini satu-satunya URL yang tersedia
+            if (!url || url.startsWith('javascript:')) continue;
+            if (!title) continue;
+
+            // Snippet: .b_caption atau p di dalam b_algo
+            const snippetEl = el.querySelector('.b_caption, .b_lineclamp2, p');
             const snippet = snippetEl?.textContent?.trim() || '';
 
-            if (!title || !url) return null;
+            results.push({ title, url, snippet, position: results.length + 1 });
+          }
 
-            return { title, url, snippet, position: index + 1 };
-          }).filter(Boolean);
+          return results;
         })()
       `,
       returnByValue: true
@@ -82,12 +84,57 @@ export default class BingAdapter extends SearchEngineAdapter {
     return result.value || [];
   }
 
-  buildDirectUrl(query, options = {}) {
-    const params = new URLSearchParams({
-      q: query,
-      setlang: options.locale || 'id',
-      count: String(options.count || 10)
+  async hasNextPage() {
+    const { result } = await this.cdp.send('Runtime.evaluate', {
+      expression: `
+        (() => {
+          const btn = document.querySelector('a.sb_pagN');
+          return !!(btn && btn.offsetParent !== null);
+        })()
+      `,
+      returnByValue: true
     });
-    return `https://www.bing.com/search?${params.toString()}`;
+    return result.value || false;
+  }
+
+  async goToNextPage() {
+    // Ambil URL dari href tombol Next — sama seperti strategi Google
+    const { result: nextUrlResult } = await this.cdp.send('Runtime.evaluate', {
+      expression: `
+        (() => {
+          const btn = document.querySelector('a.sb_pagN');
+          if (!btn) throw new Error('Next page button not found');
+          return btn.href || '';
+        })()
+      `,
+      returnByValue: true
+    });
+
+    const nextUrl = nextUrlResult.value;
+    if (!nextUrl) {
+      throw new Error('Next page button has no href');
+    }
+
+    // Navigate langsung via CDP — lebih reliable daripada synthetic click
+    await this.cdp.send('Page.navigate', { url: nextUrl });
+
+    // Tunggu halaman baru load
+    await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.cdp.removeListener('Page.loadEventFired', handler);
+        reject(new Error('Next page load timeout'));
+      }, 15000);
+
+      const handler = () => {
+        clearTimeout(timer);
+        this.cdp.removeListener('Page.loadEventFired', handler);
+        resolve();
+      };
+
+      this.cdp.on('Page.loadEventFired', handler);
+    });
+
+    // Buffer untuk JS hydration
+    await new Promise(r => setTimeout(r, 1500));
   }
 }
