@@ -11,6 +11,7 @@ export class CDPClient extends EventEmitter {
 	callbacks = new Map();
 	activePlugins = new Map();
 	isShuttingDown = false;
+  sessions = new Map();
 
 	constructor(options = {}) {
 		super();
@@ -109,7 +110,12 @@ export class CDPClient extends EventEmitter {
               '--disable-dev-shm-usage',
               '--disable-gpu',
               '--disable-software-rasterizer',
-              '--single-process'
+              '--disable-background-networking',
+              '--disable-sync',
+              '--disable-translate',
+              '--metrics-recording-only',
+              '--no-first-run',
+              '--safebrowsing-disable-auto-update'
           );
           
           if (!process.env.DISPLAY) {
@@ -238,22 +244,47 @@ export class CDPClient extends EventEmitter {
 
       ws.onmessage = (event) => {
         const data = JSON.parse(event.data);
-
+      
         if (data.id) {
-          const cb = this.callbacks.get(data.id);
-          if (cb) {
-            this.callbacks.delete(data.id);
-            if (data.error) {
-              cb.reject(new Error(`CDP Error: ${data.error.message}`));
-            } else {
-              cb.resolve(data.result);
+          // Response routing: cek apakah milik session atau default
+          if (data.sessionId && this.sessions.has(data.sessionId)) {
+            // Session-specific response
+            const session = this.sessions.get(data.sessionId);
+            const cb = session.callbacks.get(data.id);
+            if (cb) {
+              session.callbacks.delete(data.id);
+              data.error
+                ? cb.reject(new Error(`CDP Error: ${data.error.message}`))
+                : cb.resolve(data.result);
+            }
+          } else {
+            // Default session response (existing behavior — UNCHANGED)
+            const cb = this.callbacks.get(data.id);
+            if (cb) {
+              this.callbacks.delete(data.id);
+              data.error
+                ? cb.reject(new Error(`CDP Error: ${data.error.message}`))
+                : cb.resolve(data.result);
             }
           }
         } else {
-          this.emit(data.method, data.params);
+          // Event routing
+          if (data.sessionId && this.sessions.has(data.sessionId)) {
+            // Session-specific event
+            const session = this.sessions.get(data.sessionId);
+            const handlers = session.listeners.get(data.method);
+            if (handlers) {
+              for (const handler of handlers) {
+                handler(data.params);
+              }
+            }
+          } else {
+            // Global event (existing behavior — UNCHANGED)
+            this.emit(data.method, data.params);
+          }
         }
       };
-
+      
       ws.onclose = () => {
         if (this.isShuttingDown) return;
         console.warn("⚠️ [WARNING] Koneksi WebSocket ke browser terputus secara tiba-tiba.");
@@ -501,6 +532,13 @@ export class CDPClient extends EventEmitter {
 		console.log("\n🛑 [SHUTDOWN] Memulai prosedur pematian graceful...");
 
 		try {
+      if (this.sessions.size > 0) {
+        console.log(`🧹 Menutup ${this.sessions.size} session aktif...`);
+        for (const sessionId of Array.from(this.sessions.keys())) {
+          await this.closeSession(sessionId).catch(() => {});
+        }
+      }
+
 			// 1. Lepas semua plugin terlebih dahulu
 			await this.unloadPlugins();
 
@@ -616,4 +654,219 @@ export class CDPClient extends EventEmitter {
         return this.proxy;
     }
 
+  // === MULTI-SESSION SUPPORT ===
+  
+  /**
+   * Buat tab baru dan attach sebagai session terpisah.
+   * Tab ini independen dari search session utama.
+   *
+   * @param {string} url - URL awal (default: about:blank)
+   * @returns {Promise<{sessionId: string, targetId: string}>}
+   */
+  async createSession(url = 'about:blank') {
+    // Step 1: Create target via browser WS
+    const versionRes = await fetch(`${this.url}/json/version`);
+    const { webSocketDebuggerUrl } = await versionRes.json();
+  
+    const browserWs = new WebSocket(webSocketDebuggerUrl);
+    await new Promise((resolve, reject) => {
+      browserWs.onopen = resolve;
+      browserWs.onerror = () => reject(new Error('Failed to connect to browser WS'));
+    });
+  
+    let msgId = 1;
+    const browserSend = (method, params = {}) => {
+      const id = msgId++;
+      return new Promise((resolve, reject) => {
+        const timer = setTimeout(() => {
+          browserWs.removeEventListener('message', handler);
+          reject(new Error(`Timeout waiting for ${method}`));
+        }, 10000);
+        const handler = (event) => {
+          const data = JSON.parse(event.data);
+          if (data.id === id) {
+            clearTimeout(timer);
+            browserWs.removeEventListener('message', handler);
+            data.error ? reject(new Error(data.error.message)) : resolve(data.result);
+          }
+        };
+        browserWs.addEventListener('message', handler);
+        browserWs.send(JSON.stringify({ id, method, params }));
+      });
+    };
+  
+    let targetId;
+    try {
+      ({ targetId } = await browserSend('Target.createTarget', { url }));
+    } finally {
+      browserWs.close();
+    }
+  
+    // Step 2: Dapatkan WebSocket URL untuk target baru
+    const listRes = await fetch(`${this.url}/json/list`);
+    const targets = await listRes.json();
+    const targetInfo = targets.find(t => t.id === targetId);
+  
+    if (!targetInfo || !targetInfo.webSocketDebuggerUrl) {
+      // Cleanup target yang sudah dibuat tapi tidak bisa diakses
+      await this.closeTargetViaBrowser(targetId).catch(() => {});
+      throw new Error(`Target ${targetId} created but no WebSocket URL found`);
+    }
+  
+    // Step 3: Buka koneksi langsung ke target baru
+    const sessionWs = new WebSocket(targetInfo.webSocketDebuggerUrl);
+    await new Promise((resolve, reject) => {
+      sessionWs.onopen = resolve;
+      sessionWs.onerror = () => reject(new Error('Failed to connect to session WS'));
+    });
+  
+    // Step 4: Enable Page domain melalui koneksi session-specific
+    let sessionMsgId = 1;
+    const sessionSend = (method, params = {}) => {
+      const id = sessionMsgId++;
+      return new Promise((resolve, reject) => {
+        const timer = setTimeout(() => {
+          sessionWs.removeEventListener('message', handler);
+          reject(new Error(`Timeout waiting for ${method}`));
+        }, 10000);
+        const handler = (event) => {
+          const data = JSON.parse(event.data);
+          if (data.id === id) {
+            clearTimeout(timer);
+            sessionWs.removeEventListener('message', handler);
+            data.error ? reject(new Error(data.error.message)) : resolve(data.result);
+          }
+        };
+        sessionWs.addEventListener('message', handler);
+        sessionWs.send(JSON.stringify({ id, method, params }));
+      });
+    };
+  
+    try {
+      await sessionSend('Page.enable');
+    } catch (err) {
+      sessionWs.close();
+      await this.closeTargetViaBrowser(targetId).catch(() => {});
+      throw err;
+    }
+  
+    // Step 5: Register session — simpan WS connection untuk sendTo nanti
+    const sessionId = targetId; // Gunakan targetId sebagai sessionId (simpler mapping)
+    this.sessions.set(sessionId, {
+      targetId,
+      ws: sessionWs,
+      callbacks: new Map(),
+      listeners: new Map(),
+      messageId: 1
+    });
+  
+    // Setup message handler untuk session WS
+    sessionWs.onmessage = (event) => {
+      const data = JSON.parse(event.data);
+      const session = this.sessions.get(sessionId);
+      if (!session) return;
+  
+      if (data.id) {
+        const cb = session.callbacks.get(data.id);
+        if (cb) {
+          session.callbacks.delete(data.id);
+          data.error ? cb.reject(new Error(data.error.message)) : cb.resolve(data.result);
+        }
+      } else {
+        const handlers = session.listeners.get(data.method);
+        if (handlers) {
+          for (const handler of handlers) handler(data.params);
+        }
+      }
+    };
+  
+    sessionWs.onclose = () => {
+      this.sessions.delete(sessionId);
+    };
+  
+    return { sessionId, targetId };
+  }
+
+  /**
+   * Helper: close target via browser-level WS (reusable)
+   */
+  async closeTargetViaBrowser(targetId) {
+    const versionRes = await fetch(`${this.url}/json/version`);
+    const { webSocketDebuggerUrl } = await versionRes.json();
+    const browserWs = new WebSocket(webSocketDebuggerUrl);
+    await new Promise(r => { browserWs.onopen = r; });
+  
+    let msgId = 1;
+    const id = msgId++;
+    browserWs.send(JSON.stringify({ id, method: 'Target.closeTarget', params: { targetId } }));
+  
+    // Fire-and-forget, tunggu response singkat lalu close
+    await new Promise(r => setTimeout(r, 500));
+    browserWs.close();
+  }  
+  
+  /**
+   * Kirim command ke specific session via main WebSocket.
+   * Payload menyertakan sessionId agar browser route ke target yang benar.
+   *
+   * @param {string} sessionId
+   * @param {string} method
+   * @param {object} params
+   * @returns {Promise<any>}
+   */
+  sendTo(sessionId, method, params = {}) {
+    const session = this.sessions.get(sessionId);
+    if (!session) {
+      return Promise.reject(new Error(`Session ${sessionId} not found`));
+    }
+  
+    if (!session.ws || session.ws.readyState !== WebSocket.OPEN) {
+      return Promise.reject(new Error(`Session ${sessionId} WebSocket not connected`));
+    }
+  
+    const id = session.messageId++;
+    return new Promise((resolve, reject) => {
+      session.callbacks.set(id, { resolve, reject });
+      session.ws.send(JSON.stringify({ id, method, params }));
+    });
+  }
+  
+  /**
+   * Register event listener untuk specific session.
+   *
+   * @param {string} sessionId
+   * @param {string} event - e.g., 'Page.loadEventFired'
+   * @param {Function} handler
+   */
+  onSession(sessionId, event, handler) {
+    const session = this.sessions.get(sessionId);
+    if (!session) throw new Error(`Session ${sessionId} not found`);
+  
+    if (!session.listeners.has(event)) {
+      session.listeners.set(event, []);
+    }
+    session.listeners.get(event).push(handler);
+  }
+  
+  /**
+   * Tutup session dan bersihkan resources.
+   * Aman dipanggil berulang kali (idempotent).
+   *
+   * @param {string} sessionId
+   */
+  async closeSession(sessionId) {
+    const session = this.sessions.get(sessionId);
+    if (!session) return;
+  
+    // Close session WS
+    if (session.ws && session.ws.readyState === WebSocket.OPEN) {
+      session.ws.close();
+    }
+  
+    // Close target via browser WS
+    await this.closeTargetViaBrowser(session.targetId).catch(() => {});
+  
+    this.sessions.delete(sessionId);
+  }  
+  
 }
