@@ -32,9 +32,13 @@ export default class SearchEngineScenario {
   }
 
   registerAdapter(name, adapter) {
+    // ✅ Inject CDPClient ke adapter jika belum ada
+    if (!adapter.cdp && this.cdp) {
+      adapter.cdp = this.cdp;
+    }
     this.adapters.set(name, adapter);
   }
-
+  
   /**
    * Entry point utama - dipanggil oleh ScenarioManager.run()
    */
