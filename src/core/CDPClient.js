@@ -868,5 +868,24 @@ export class CDPClient extends EventEmitter {
   
     this.sessions.delete(sessionId);
   }  
+
+  /**
+   * Mengambil Accessibility Tree penuh dari halaman yang sedang aktif di session.
+   * AXTree memberikan representasi semantik yang sudah diproses browser engine:
+   * - Roles (heading, list, main, navigation, dll)
+   * - Nama/label yang sudah di-resolve
+   * - Hierarki landmark yang benar
+   * - Elemen hidden/dekoratif sudah dibuang
+   *
+   * @param {string} sessionId - Session ID target (atau null untuk main session)
+   * @returns {Promise<Array<{nodeId, role, name, value, children, properties}>>}
+   */
+  async getFullAXTree(sessionId = null) {
+    const result = sessionId
+      ? await this.sendTo(sessionId, 'Accessibility.getFullAXTree')
+      : await this.send('Accessibility.getFullAXTree');
+  
+    return result?.nodes || [];
+  }  
   
 }
